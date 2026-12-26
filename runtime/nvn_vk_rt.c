@@ -37,6 +37,10 @@
  *   AG_RT_DEBUG (1: no AO fallback, 2: split screen, 3: build only, 4: normal agreement, 5: face normals,
  *   6: GI only, 7: eye-ray albedo, 8: RT lamp evaluation in place of game diffuse light). */
 
+/* Camera matrices are exported by the game's game_shim_eh.c. */
+typedef struct { float m[64]; } GameCam;
+__declspec(dllimport) extern GameCam game_cam_ring[16];
+
 #define RT_PIPES_A_FRAME 4
 #define RT_PIPES 11
 #define RT_VF 8                                    /* floats a captured vertex: x y z, the draw's culling rule; u v, the material's slot, 0 */
@@ -2004,19 +2008,19 @@ static void rt_draw(VStage *fs, int potential) {
     if (patched) { g_rt_mask_view = H.none.all; g_rt_mask_smp = H.lin; }
     if (kind >= 2) { g_rt_mask_view = H.zero.all; g_rt_mask_smp = H.lin; }
     if (potential || H.frame != F.frame || !H.depth || H.depth->dead) return;
-    if (H.tried != F.frame && fsr_reads_vt(fs, H.depth, H.depth->vk)) { H.tried = F.frame; rt_frame(); }
+    if (H.tried != F.frame && fsr_reads(fs, H.depth)) { H.tried = F.frame; rt_frame(); }
     if (R.ncol == 1 && !R.depth.tex && c && H.ao_frame != F.frame) {
         Tex *ao_t = game_rt_find_ao_target(fs, c, H.depth);
         if (ao_t) { H.ao = ao_t; H.ao_frame = F.frame; return; }
     }
     int is_lt = c && game_rt_is_light_target(c) && R.depth.tex == H.depth;
-    if (is_lt && H.ao_frame != F.frame && (rt_mode() & 4) && R.blend_on && H.gbuf && !H.gbuf->dead && fsr_reads_vt(fs, H.gbuf, H.gbuf->vk)) rt_light_note(fs);
+    if (is_lt && H.ao_frame != F.frame && (rt_mode() & 4) && R.blend_on && H.gbuf && !H.gbuf->dead && fsr_reads(fs, H.gbuf)) rt_light_note(fs);
     if (is_lt && H.built == F.frame && (rt_mode() & 18)) {
         int sh = 0;
         for (int i = 0; i < fs->nsmp; i++) sh |= fs->smp[i].shadow;
-        if (rt_mode() & 16) { if (sh && H.ao_frame != F.frame && H.gbuf && fsr_reads_vt(fs, H.gbuf, H.gbuf->vk)) rt_light_keep(fs); sh = 0; }
+        if (rt_mode() & 16) { if (sh && H.ao_frame != F.frame && H.gbuf && fsr_reads(fs, H.gbuf)) rt_light_keep(fs); sh = 0; }
         if (sh && patched) { rt_light(fs); return; }
-        if (sh && H.none.vt && H.gbuf && fsr_reads_vt(fs, H.gbuf, H.gbuf->vk)) { R.prog[1]->st[1].rtsh = 1; R.prog[1]->st[1].vk = NULL; H.marked++; return; }
+        if (sh && H.none.vt && H.gbuf && fsr_reads(fs, H.gbuf)) { R.prog[1]->st[1].rtsh = 1; R.prog[1]->st[1].vk = NULL; H.marked++; return; }
     }
     if (H.ao_frame == F.frame && c && R.depth.tex == H.depth && (rt_mode() & 4) && game_rt_is_material_draw(fs, c)) {
         if (!kind && H.none.vt) {
@@ -2026,7 +2030,7 @@ static void rt_draw(VStage *fs, int potential) {
         Tex *alb = game_rt_material_albedo(fs);
         if (alb) H.mat_pending = alb;
     }
-    if (H.ran != F.frame && H.ao_frame == F.frame && R.depth.tex == H.depth && H.ao && !H.ao->dead && H.ao->vk && c && fsr_reads_vt(fs, H.ao, H.ao->vk)) {
+    if (H.ran != F.frame && H.ao_frame == F.frame && R.depth.tex == H.depth && H.ao && !H.ao->dead && H.ao->vk && c && fsr_reads(fs, H.ao)) {
         H.ran = F.frame; H.scene = c; H.scene_frame = F.frame;
         if (rt_mode() & 1) rt_run();
         if (rt_mode() & 4) rt_gi(fs);
@@ -2034,7 +2038,7 @@ static void rt_draw(VStage *fs, int potential) {
     if (kind >= 2 && H.gi_last == F.frame && c == H.scene && (rt_mode() & 4) && !((int)rt_env("AG_RT_DEBUG", 0.0f) == 2)) g_rt_mask_view = H.gi[3].all;
     if (H.ran == F.frame && H.scene_frame == F.frame && c == H.scene) return;
     if ((rt_mode() & 4) && H.scene_frame == F.frame && H.prev_frame != F.frame && H.keep_tried != F.frame && c && !c->dead && c->vk && !H.scene->dead && H.scene->vk && c->vk != H.scene->vk &&
-        fsr_reads_vt(fs, H.scene, H.scene->vk)) { H.keep_tried = F.frame; rt_keep_scene(); }
+        fsr_reads(fs, H.scene)) { H.keep_tried = F.frame; rt_keep_scene(); }
 }
 
 /* TEST/scripting: AG_RT_CMD=<file>, read and truncated each frame (bake <v>, reload, shot <path>, log, depth <path>) */
