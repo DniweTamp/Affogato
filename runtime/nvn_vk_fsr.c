@@ -423,6 +423,7 @@ static struct {
     int w, h, uw, uh, blit, out; FImg img[FI_N];      /* out: FI_OUT or FI_SHARP, the finished picture of the last run */
            /* w, h: the scene's (render) size; uw, uh: the output's; blit: the output is RGBA16F (no storage for the scene's format) */
     Tex *col; LONG64 up_frame, missed;             /* col: the scene colour of the last run; up_frame: FI_OUT filled from it without FSR (fsr_up_view) */
+    Tex *post_tex; VTex *post_vt; LONG64 post_frame; /* FX_TAA_*: the image after the game's temporal pass, read by its DoF and tonemap */
     FsrConst k; uint32_t res_index; int fresh;    /* fresh: resources just made: clear them, reset */
     double prev_vp[16]; float prev_fwd[3], prev_pos[3]; int have_prev;
     LONG64 frame, ran, depth_frame, cam_frame, ao_frame; LONG64 t_last;      /* ao_frame: the frame of the last AO pass (nvn_vk_ao.c) */
@@ -738,7 +739,7 @@ static void fsr_resize(int w, int h, int uw, int uh, VkFormat col, int is_taa) {
         if (o && o->w == iw && o->h == ih && o->levels == lv && o->fmt == f) continue;      /* [issue 245] kept: at a resolution level of the game only the scene-size images change (fsr_run clears them all) */
         if (o) vt_garbage(o);
         made++; if (i == FI_LUT) lut_new = 1;
-        fsr_img(&F.img[i], f, iw, ih, lv, i == FI_MV && fsr_mv_on() ? 3 : i != FI_LUT);      /* (size 4 also holds the locks and the history) */
+        fsr_img(&F.img[i], f, iw, ih, lv, (i == FI_MV && fsr_mv_on()) || (GAME_UPSCALED_DOF && (i == FI_OUT || i == FI_SHARP || i == FI_LVL) && fmt_supported(f, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ? 3 : i != FI_LUT);      /* (size 4 also holds the locks and the history) */
     }
     if (is_taa) {
         VTex *o = T.prev.vt;
@@ -1080,7 +1081,7 @@ static void fsr_run(Tex *col, Tex *depth, int fx) {
     pass_end();
     cmd_begin();
     pt_mark(w, h, 0, 0x118, 0, 0, 1);              /* WT_VK_PASSTIME: FSR/TAA (and its copy) as a kind of its own, "format 0x118" */
-    fsr_barrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);      /* FI_OUT: an earlier tonemap's read, fsr_up_view's blit */
+    fsr_barrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | (GAME_UPSCALED_DOF ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0), VK_ACCESS_TRANSFER_WRITE_BIT | (GAME_UPSCALED_DOF ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);      /* FI_OUT: an earlier tonemap's read, fsr_dof_target's draw, fsr_up_view's blit */
     int lvl_new = luw != F.luw || luh != F.luh;
     F.luw = luw; F.luh = luh;
     if (w != F.w || h != F.h || uw != F.uw || uh != F.uh || lvl_new || F.for_taa != is_taa || !F.img[FI_OUT].vt || (!F.blit && F.img[FI_OUT].vt->fmt != vc->fmt)) fsr_resize(w, h, uw, uh, vc->fmt, is_taa);
@@ -1326,11 +1327,49 @@ static VkImageView fsr_dither_view(int s, unsigned u, Tex *t, VTex *vt, const Vi
     }
     return d->ph[0] ? d->view[fsr_dither_phase_of(F.frame)] : NULL;
 }
+/* GAME_UPSCALED_DOF: while the upscaler's picture is larger than the scene, the game's
+ * depth-of-field pass (FX_DOF) draws directly into that picture. Its completed result is
+ * then blitted back to the image the game's tonemap reads. */
+static VTex *fsr_dof_target(VkImageView *view) {
+    if (!GAME_UPSCALED_DOF || !fsr_temporal() || F.ran != F.frame || (F.luw == F.w && F.luh == F.h)) return NULL;
+    if (!R.prog[1] || stage_fx(&R.prog[1]->st[1]) != FX_DOF) return NULL;
+    if (R.ncol != 1 || R.depth.tex || !R.col[0].tex || R.col[0].tex->dead) return NULL;
+    if (F.post_frame != F.frame || !F.post_vt || R.col[0].tex->vk != F.post_vt) return NULL;
+    VTex *fo = F.img[F.out].vt;
+    if (!fo || !(fo->storage & 2)) return NULL;
+    if (view) *view = F.img[F.out].lvl[0];
+    return fo;
+}
+static void fsr_dof_begin(void) {
+    fsr_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+}
+static void fsr_dof_end(void) {
+    fsr_barrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VTex *fo = F.img[F.out].vt;
+    VTex *pv = F.post_tex && !F.post_tex->dead && F.post_tex->vk == F.post_vt ? F.post_vt : NULL;
+    if (fo && pv && fmt_supported(pv->fmt, VK_FORMAT_FEATURE_BLIT_DST_BIT) && rs_filter(fo) == VK_FILTER_LINEAR) {
+        vt_layout(pv, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b; memset(&b, 0, sizeof b);
+        b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.srcSubresource.layerCount = b.dstSubresource.layerCount = 1;
+        b.srcOffsets[1].x = fo->w; b.srcOffsets[1].y = fo->h; b.srcOffsets[1].z = 1;
+        b.dstOffsets[1].x = pv->w; b.dstOffsets[1].y = pv->h; b.dstOffsets[1].z = 1;
+        vkCmdBlitImage(R.cmd, fo->img, VK_IMAGE_LAYOUT_GENERAL, pv->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    }
+}
+
 /* nvn_vk_draw.c resolve_sampler: a tonemap (FX_GRAIN) into a target at the picture's scale (rs_promote) reads FSR's output in place
  * of the scene colour (the 2:1 bloom reads the scene colour at its own size, see fsr_run). In a frame FSR did not run, a linear
  * enlargement of the scene colour (counted: the 1800-run line). NULL: the game's image. */
+static int fsr_is_col(const Tex *t, const VTex *vt) { return F.col && (t == F.col || (F.ran == F.frame && vt && vt == (VTex *)F.col->vk) || (F.post_frame == F.frame && vt && vt == F.post_vt)); }
+
 static VkImageView fsr_up_view(int s, Tex *t, VTex *vt, const View *view) {
-    if (s != 1 || t != F.col || (F.luw == F.w && F.luh == F.h) || !R.prog[1] || stage_fx(&R.prog[1]->st[1]) != FX_GRAIN || !R.ncol || !R.col[0].tex || !fsr_want()) return NULL;
+    if (s != 1 || !fsr_is_col(t, vt) || (F.luw == F.w && F.luh == F.h) || !R.prog[1] || stage_fx(&R.prog[1]->st[1]) != FX_GRAIN || !R.ncol || !R.col[0].tex || !fsr_want()) return NULL;
     if (fsr_is_fsr1(g_rs_mode)) {
         if (!F1.scene_out || !F1.scene_out->vt) return NULL;
         Tex *c = R.col[0].tex;
@@ -1395,7 +1434,16 @@ static void fsr_draw(VStage *fs) {
             unsigned un = fs->smp[i].unit;
             Tex *t = NULL; View view; SamplerParams sp;
             if (un >= 32 || !(nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][un], &t, &view, &sp) & 1) || !t || t->dead || !t->vk) continue;
-            if (t != c && t->b.width == F.depth->b.width && t->b.height == F.depth->b.height && fsr_hdr(t->vk) && ((VTex *)t->vk)->samples == 1) { if (aod) ao_run(t, F.depth, ao); else fsr_run(t, F.depth, fx); break; }
+            if (t != c && t->b.width == F.depth->b.width && t->b.height == F.depth->b.height && fsr_hdr(t->vk) && ((VTex *)t->vk)->samples == 1) {
+                if (aod) ao_run(t, F.depth, ao);
+                else {
+                    fsr_run(t, F.depth, fx);
+                    if (GAME_UPSCALED_DOF && F.ran == F.frame) {
+                        F.post_tex = t; F.post_vt = vt_get(t); F.post_frame = F.frame;
+                    }
+                }
+                break;
+            }
         }
     /* upscaling: the target of a tonemap that reads FSR's scene colour goes to the picture's scale (before this draw's pass) */
     if (fsr && fx == FX_GRAIN && c && !c->dead && c->vk && !((VTex *)c->vk)->post && F.col && (F.luw != F.w || F.luh != F.h) && fsr_reads(fs, F.col)) rs_promote(c);
